@@ -90,7 +90,7 @@ CI 는 **build**(Gradle 컴파일 + 테스트) → **smoke**(compose 로 띄운 
 
 | 무엇 | 안 풀면 |
 |---|---|
-| develop 머지로 ECR 에 올린 태그를 deploy 레포에 자동으로 커밋하지 않는다 (`deploy-tag` 없음) | 배포 (승조) : org 시크릿 `DEPLOY_APP_SECRET` 범위에 이 레포를 넣고 레포 변수 `DEPLOY_APP_ID` 를 둔 뒤 backend `deploy-tag` job 을 옮긴다 | EKS 쇼핑몰 이미지 태그를 deploy 레포에 손으로 적어야 한다 |
+| develop 머지로 ECR 에 올린 태그를 deploy 레포에 자동으로 커밋하지 않는다 (`deploy-tag` 없음, 승조) | EKS 쇼핑몰 이미지 태그를 deploy 레포에 손으로 적어야 한다. 풀려면 org 시크릿 `DEPLOY_APP_SECRET` 범위에 이 레포를 넣고 레포 변수 `DEPLOY_APP_ID` 를 둔 뒤 backend `deploy-tag` job 을 옮긴다 |
 | 에이전트는 2.x 에 머문다 (3.0 은 올리지 않기로 함, `#47`) | 막힌 것은 아니다. 3.0 은 DB 호출 Attribute 를 `db.system` 에서 `db.system.name` 으로 바꾸는데 backend `mv_server_map_1m` 은 `db.system` 만 봐서, 올리면 MySQL · Redis 가 Service map 에서 외부로 잘못 그려진다. **올리게 되면 먼저** 수집 쪽 집계가 두 키를 다 보게 한다 (`#32` research 2.2) |
 | 덤프 머리줄에 `elapsed=` 가 없다 (`#57`) | ThreadMXBean 이 스레드 시작 시각을 주지 않는다. `cpu=` 만 있어도 "CPU 를 먹는 스레드" 는 찾을 수 있고(화면 정렬), 두 덤프의 `cpu=` 차이로 지금 쓰는 스레드를 가른다. nid 가 필요해지면(서버 셸 `top -H` 와 짝 맞추기) HotSpot 한정으로 `com.sun.management:type=DiagnosticCommand` 의 `threadPrint` 가 진짜 jstack 글을 준다(JRE 이미지에서 확인, 2026-11-13) |
 | 에이전트 오버헤드 기준이 빠듯하다 | 요구사항을 실측에 맞게 고쳤다(backend ADR `#56` : 파드당 CPU 1개 · 초당 주문 20건에서 1코어 대비 +3%p, 메모리 150MB). 지금 값은 통과(+1.4 ~ +2.1%p, 최대 141MB)지만 초당 40건이면 order · inventory 가 +3.5 · +3.6%p 로 넘고 메모리 여유는 9MB 다. 실제 파드 부하가 정해지거나 에이전트 버전을 올리면 `perf/overhead/` 로 다시 잰다 (`#36`). **`#51` 이 「설정으로 줄이는 길」을 닫았다** : 전송 간격 · 샘플링 · 배치로는 CPU 가 안 줄어 기준을 못 지키게 되면 **파드 limit 을 올리거나 계측 범위를 줄이는 것**뿐이다 |
