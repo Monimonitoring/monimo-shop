@@ -2,7 +2,8 @@
 #   build : Gradle 컴파일 + 테스트
 #   smoke : compose 로 mysql · redis · pg-stub · payment · inventory · order · gateway 를 이미지부터 빌드해 띄우고 k6 smoke
 #           (Dockerfile · 에이전트 부착 · compose 순서 · API · 재고 조회 · 품절 409 를 한 번에)
-# 이미지는 Phase 1a 라 만들기만 하고 올리지 않는다 (monimo-backend ci.yml 과 같은 정책).
+#   docker-image : 서비스 넷 이미지를 arm 러너에서 arm64 로 만들고, develop 머지면 ECR monimo/shop-<서비스> 에 커밋 SHA 태그로 올린다
+#                  (EKS 노드가 arm64(t4g · Graviton)라 amd64 이미지는 exec format error 로 죽는다. backend #307 과 같은 방식)
 # Collector 가 없어도 쇼핑몰은 뜨므로 backend 는 받지 않는다 (에이전트는 전송 실패를 로그로만 남긴다).
 name: ci
 
@@ -32,6 +33,46 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: 빌드 + 테스트
         run: ./gradlew build
+
+  docker-image:
+    name: docker-image (${{ matrix.service }})
+    needs: build
+    # arm 러너 : EKS 노드가 arm64 다. 공개 레포라 무료이고 QEMU 흉내 빌드는 Gradle 이 몇 배 느려서 안 쓴다 (backend #307)
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      matrix:
+        service: [gateway, order, payment, inventory]
+    # 이 job 만 GitHub 에게 OIDC 증명서를 받아도 된다 (AWS 역할 monimo-ci-shop 을 빌리는 데 쓴다, 저장해 둔 키는 없다)
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # develop 에 머지됐을 때만 ECR 에 올린다. PR 은 만들기만 한다. 레포 변수 AWS_ROLE_ARN 이 비어 있으면 올리기를 건너뛴다
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && vars.AWS_ROLE_ARN != '' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: AWS 로그인 (GitHub OIDC 로 역할 빌리기)
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-2
+      - name: ECR 로그인
+        if: env.PUSH == 'true'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v4
+      - name: 이미지 만들기 (develop 머지면 ECR 에 커밋 SHA 태그로 올린다)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          target: ${{ matrix.service }}
+          push: ${{ env.PUSH == 'true' }}
+          # 태그는 커밋 SHA 하나만 : latest 는 Argo CD 가 바뀐 것을 못 본다
+          tags: ${{ env.PUSH == 'true' && format('{0}/monimo/shop-{1}:{2}', steps.ecr.outputs.registry, matrix.service, github.sha) || format('monimo/shop-{0}:ci', matrix.service) }}
+          cache-from: type=gha,scope=shop-${{ matrix.service }}-arm64
+          cache-to: type=gha,mode=max,scope=shop-${{ matrix.service }}-arm64
 
   smoke:
     name: smoke (compose + k6)
