@@ -53,7 +53,7 @@ Kotlin 2.2 · Java 17 · Spring Boot 3.5 · Gradle 멀티모듈. 버전은 `grad
 3. 커밋 메시지는 `<타입>(<범위>): <요약>`. 타입은 feat · fix · docs · chore · refactor · test.
 4. PR 의 base 는 `develop`. `main` · `develop` 직접 push 는 막혀 있다.
 
-CI 는 **build**(Gradle 컴파일 + 테스트) → **smoke**(compose 로 띄운 뒤 k6 초당 1건 · 10초, checks 100%)를 돈다. smoke 가 깨지면 호출 골격이 깨진 것이다. **docker-image**(서비스 넷, arm 러너 `ubuntu-24.04-arm` 에서 arm64)는 build 뒤에 따로 돌고 develop 머지면 ECR `monimo/shop-<서비스>` 에 커밋 SHA 태그로 올린다 (`#59`).
+CI 는 **build**(Gradle 컴파일 + 테스트) → **smoke**(compose 로 띄운 뒤 k6 초당 1건 · 10초, checks 100%)를 돈다. smoke 가 깨지면 호출 골격이 깨진 것이다. **docker-image**(서비스 넷, arm 러너 `ubuntu-24.04-arm` 에서 arm64)는 build 뒤에 따로 돌고 develop 머지면 ECR `monimo/shop-<서비스>` 에 커밋 SHA 태그로 올린다 (`#59`). 넷이 다 올라가면 **deploy-tag** 가 그 SHA 를 deploy 레포 `overlays/eks/4-shop` 에 GitHub App 봇으로 커밋한다 (`#61`, overlay 가 아직 없으면 건너뛴다).
 
 ## 4. 담당
 
@@ -85,12 +85,12 @@ CI 는 **build**(Gradle 컴파일 + 테스트) → **smoke**(compose 로 띄운 
 - 2026-10-26 코드 안 문자열도 같은 이름으로 바꿨다 (backend `#241`) : 테스트 이름 · Extension 로그 문구(`Collector 가 명령 폴링에 …`)
 - 2026-11-13 Extension 덤프 글을 jstack 과 같은 모양으로 (`#57`, web `#102`). e2e(11-10)에서 화면 파서(jstack 가정)가 우리 글의 상태 · 락을 못 읽어 전부 RUNNABLE 로 보였다. 상태 줄 `java.lang.Thread.State: …`, 락 줄 `<0x…> (a 클래스)`(identityHashCode), 스레드별 `cpu=`, 끝에 `Found one Java-level deadlock:` 절. 정보원은 ThreadMXBean 그대로라 JVM 멈춤 · 대상 JVM 요구가 안 바뀐다. nid · elapsed · JVM 내부 스레드는 없다. 자기 Attach(JDK 이미지 · `allowAttachSelf` 필요)와 `DiagnosticCommand` MBean(HotSpot 전용)은 비교 뒤 기각
 - 2026-12-12 이미지를 arm64 로 만들어 develop 머지마다 ECR 에 올린다 (`#59`). EKS 노드가 arm64(`t4g`)라 amd64 이미지는 `exec format error` 로 죽는다 (backend `#307` 과 같은 방식). AWS 쪽 : ECR `monimo/shop-{gateway,order,payment,inventory}`(태그 불변 · 스캔 · 최근 20개), 역할 `monimo-ci-shop`(이 레포 develop 만 신뢰, 경계 `monimo-ci-boundary`, `monimo/*` push 만), 레포 변수 `AWS_ROLE_ARN`. pg-stub 은 공식 wiremock 이미지라 따로 만들지 않는다
+- 2026-12-12 ECR 태그를 deploy 레포에 커밋한다 (`#61`) : backend `deploy-tag` 를 옮겼다. org 시크릿 `DEPLOY_APP_SECRET` 범위에 이 레포를 넣고 레포 변수 `DEPLOY_APP_ID` 를 뒀다. 대상은 `overlays/eks/4-shop` 의 이미지 넷이고, 옛 실행 Re-run 으로 내려가지 않게 compare 검사를 그대로 둔다. deploy 레포에 그 overlay 가 아직 없으면 notice 만 남기고 건너뛴다
 
 ## 6. 지금 막혀 있는 것
 
 | 무엇 | 안 풀면 |
 |---|---|
-| develop 머지로 ECR 에 올린 태그를 deploy 레포에 자동으로 커밋하지 않는다 (`deploy-tag` 없음, 승조) | EKS 쇼핑몰 이미지 태그를 deploy 레포에 손으로 적어야 한다. 풀려면 org 시크릿 `DEPLOY_APP_SECRET` 범위에 이 레포를 넣고 레포 변수 `DEPLOY_APP_ID` 를 둔 뒤 backend `deploy-tag` job 을 옮긴다 |
 | 에이전트는 2.x 에 머문다 (3.0 은 올리지 않기로 함, `#47`) | 막힌 것은 아니다. 3.0 은 DB 호출 Attribute 를 `db.system` 에서 `db.system.name` 으로 바꾸는데 backend `mv_server_map_1m` 은 `db.system` 만 봐서, 올리면 MySQL · Redis 가 Service map 에서 외부로 잘못 그려진다. **올리게 되면 먼저** 수집 쪽 집계가 두 키를 다 보게 한다 (`#32` research 2.2) |
 | 덤프 머리줄에 `elapsed=` 가 없다 (`#57`) | ThreadMXBean 이 스레드 시작 시각을 주지 않는다. `cpu=` 만 있어도 "CPU 를 먹는 스레드" 는 찾을 수 있고(화면 정렬), 두 덤프의 `cpu=` 차이로 지금 쓰는 스레드를 가른다. nid 가 필요해지면(서버 셸 `top -H` 와 짝 맞추기) HotSpot 한정으로 `com.sun.management:type=DiagnosticCommand` 의 `threadPrint` 가 진짜 jstack 글을 준다(JRE 이미지에서 확인, 2026-11-13) |
 | 에이전트 오버헤드 기준이 빠듯하다 | 요구사항을 실측에 맞게 고쳤다(backend ADR `#56` : 파드당 CPU 1개 · 초당 주문 20건에서 1코어 대비 +3%p, 메모리 150MB). 지금 값은 통과(+1.4 ~ +2.1%p, 최대 141MB)지만 초당 40건이면 order · inventory 가 +3.5 · +3.6%p 로 넘고 메모리 여유는 9MB 다. 실제 파드 부하가 정해지거나 에이전트 버전을 올리면 `perf/overhead/` 로 다시 잰다 (`#36`). **`#51` 이 「설정으로 줄이는 길」을 닫았다** : 전송 간격 · 샘플링 · 배치로는 CPU 가 안 줄어 기준을 못 지키게 되면 **파드 limit 을 올리거나 계측 범위를 줄이는 것**뿐이다 |

@@ -4,6 +4,7 @@
 #           (Dockerfile · 에이전트 부착 · compose 순서 · API · 재고 조회 · 품절 409 를 한 번에)
 #   docker-image : 서비스 넷 이미지를 arm 러너에서 arm64 로 만들고, develop 머지면 ECR monimo/shop-<서비스> 에 커밋 SHA 태그로 올린다
 #                  (EKS 노드가 arm64(t4g · Graviton)라 amd64 이미지는 exec format error 로 죽는다. backend #307 과 같은 방식)
+#   deploy-tag   : 넷이 다 올라가면 그 SHA 를 deploy 레포 overlays/eks/4-shop 에 커밋한다 (overlay 가 아직 없으면 건너뛴다)
 # Collector 가 없어도 쇼핑몰은 뜨므로 backend 는 받지 않는다 (에이전트는 전송 실패를 로그로만 남긴다).
 name: ci
 
@@ -73,6 +74,110 @@ jobs:
           tags: ${{ env.PUSH == 'true' && format('{0}/monimo/shop-{1}:{2}', steps.ecr.outputs.registry, matrix.service, github.sha) || format('monimo/shop-{0}:ci', matrix.service) }}
           cache-from: type=gha,scope=shop-${{ matrix.service }}-arm64
           cache-to: type=gha,mode=max,scope=shop-${{ matrix.service }}-arm64
+
+  # ECR 에 올린 넷 이미지의 태그를 deploy 레포 overlays/eks/4-shop 에 커밋한다 (backend ci.yml deploy-tag 를 옮겼다).
+  # Argo CD 는 레지스트리가 아니라 Git 만 본다 : 이 커밋이 생겨야 "새 버전이 나왔다" 를 안다.
+  # 넷이 전부 올라간 뒤에만 돈다(needs) : 하나라도 실패한 SHA 를 커밋하면 그 파드가 ImagePullBackOff 가 된다.
+  # 자격증명은 GitHub App 토큰(1시간 · deploy 레포 하나 · 레포 변수 DEPLOY_APP_ID · org 시크릿 DEPLOY_APP_SECRET). 개인 PAT · deploy key 는 쓰지 않는다
+  deploy-tag:
+    name: deploy-tag
+    needs: docker-image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop' && vars.AWS_ROLE_ARN != '' && vars.DEPLOY_APP_ID != ''
+    runs-on: ubuntu-latest
+    # 머지 두 번이 거의 같이 끝나면 커밋이 엇갈린다 : 줄을 세워 하나씩 커밋한다 (취소하지 않는다 — 뒤의 것이 이긴다)
+    concurrency:
+      group: deploy-tag
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: GitHub App 토큰 (deploy 레포 하나만)
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.DEPLOY_APP_ID }}
+          private-key: ${{ secrets.DEPLOY_APP_SECRET }}
+          owner: ${{ github.repository_owner }}
+          repositories: monimo-deploy
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/monimo-deploy
+          ref: develop
+          token: ${{ steps.app-token.outputs.token }}
+          path: deploy
+
+      # deploy 레포에 쇼핑몰 overlay 가 아직 없을 수 있다 (매니페스트를 먼저 올려야 한다) : 그때는 실패가 아니라 건너뛴다
+      # 옛 실행을 Re-run 하면 옛 SHA 로 내려가는 일을 막는다 (backend #285) : "지금 올라가 있는 것보다 새것인가" 로 본다
+      - name: overlay 가 없거나 올라가 있는 SHA 보다 옛것이면 건너뛴다
+        id: guard
+        working-directory: deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ ! -f overlays/eks/4-shop/kustomization.yaml ]; then
+            echo "::notice::deploy 레포 develop 에 overlays/eks/4-shop 이 아직 없다. 태그를 커밋하지 않는다"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # yq 가 실패하면 여기서 job 이 멈춘다 : 검사가 고장 나서 조용히 통과하는 일이 없게 grep 과 나눠 둔다
+          all=$(yq '.images[] | select(.name == "monimo-local.invalid/shop-*") | .newTag // ""' overlays/eks/4-shop/kustomization.yaml)
+          tags=$(grep -E '^[0-9a-f]{40}$' <<<"$all" | sort -u || true)
+          for deployed in $tags; do
+            [ "$deployed" = "$SHA" ] && continue
+            status=$(gh api "repos/${REPO}/compare/${deployed}...${SHA}" --jq .status)
+            echo "올라가 있는 ${deployed:0:7} 대비 이번 ${SHA:0:7} : ${status}"
+            if [ "$status" != "ahead" ]; then
+              echo "::notice::이번 ${SHA:0:7} 은 올라가 있는 ${deployed:0:7} 보다 새것이 아니다(${status}). 커밋하지 않는다. 일부러 되돌리려면 deploy 레포에서 revert 한다"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: EKS overlay 의 이미지 줄을 이 커밋 SHA 로
+        if: steps.guard.outputs.skip != 'true'
+        working-directory: deploy/overlays/eks/4-shop
+        env:
+          ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          SHA: ${{ github.sha }}
+        run: |
+          # 계정 번호는 역할 ARN 에서 꺼낸다 (arn:aws:iam::<계정>:role/...)
+          account=$(cut -d: -f5 <<<"$ROLE_ARN")
+          registry="${account}.dkr.ecr.ap-northeast-2.amazonaws.com"
+          kustomize version
+          for s in gateway order payment inventory; do
+            kustomize edit set image "monimo-local.invalid/shop-${s}=${registry}/monimo/shop-${s}:${SHA}"
+          done
+          kustomize build . | grep -E '^\s+image: .*monimo/shop-' || true
+
+      - name: deploy 레포에 커밋
+        if: steps.guard.outputs.skip != 'true'
+        working-directory: deploy
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if git diff --quiet; then
+            echo "::notice::이미지 줄이 이미 ${SHA:0:7} 이다. 커밋하지 않는다"
+            exit 0
+          fi
+          # 커밋 작성자를 App 봇으로 둔다 : 사람 이름이 아니라 "CI 가 바꿨다" 가 로그에 남는다
+          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git commit -am "chore(images): shop ${SHA:0:7} 이미지 넷 (eks)" -m "${RUN_URL}"
+          # 다른 커밋(backend 봇 포함)이 먼저 들어왔으면 그 위로 다시 얹는다. 세 번까지
+          for _ in 1 2 3; do
+            git push origin HEAD:develop && exit 0
+            git pull --rebase origin develop
+          done
+          echo "::error::deploy 레포 develop 에 세 번 다 못 올렸다"
+          exit 1
 
   smoke:
     name: smoke (compose + k6)
