@@ -8,8 +8,17 @@ class JsonCommandTest : BehaviorSpec({
     Given("Collector 가 준 명령 JSON") {
         When("필드가 다 있으면") {
             val cmd = Command.parse("""{"command_id":"c-1","type":"THREAD_DUMP","reply_to":"http://collector:8081","timeout_ms":12000}""")
-            Then("command_id · type · reply_to · timeout_ms 를 읽는다") {
+            Then("command_id · type · reply_to · timeout_ms 를 읽고, count · interval_ms 가 없으면 한 장이다") {
                 cmd shouldBe Command("c-1", "THREAD_DUMP", "http://collector:8081", 12_000)
+            }
+        }
+        When("count · interval_ms 가 있으면") {
+            Then("읽고, 범위(1~5장 · 0~10초) 밖이면 자른다") {
+                Command.parse("""{"command_id":"c-1","type":"THREAD_DUMP","reply_to":"http://x","count":3,"interval_ms":3000}""") shouldBe
+                    Command("c-1", "THREAD_DUMP", "http://x", 10_000, 3, 3_000)
+                val big = Command.parse("""{"command_id":"c-1","type":"THREAD_DUMP","reply_to":"http://x","count":50,"interval_ms":60000}""")!!
+                big.count() shouldBe 5
+                big.intervalMs() shouldBe 10_000
             }
         }
         When("timeout_ms 가 없으면") {
