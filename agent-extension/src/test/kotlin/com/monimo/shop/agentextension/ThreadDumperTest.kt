@@ -13,7 +13,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.util.concurrent.CountDownLatch
 
-/** 이 테스트 JVM 의 진짜 덤프로 모양과 연타 보호(10초)를 본다 */
+/** 이 테스트 JVM 의 진짜 덤프로 모양을 본다 */
 class ThreadDumperTest : BehaviorSpec({
     class MovableClock(var now: Instant) : Clock() {
         override fun getZone() = ZoneOffset.UTC
@@ -51,18 +51,10 @@ class ThreadDumperTest : BehaviorSpec({
                 }
             }
         }
-        When("10초 안에 또 오면") {
+        When("곧바로 또 뜨면") {
             val first = dumper.dump()
-            clock.now = clock.now.plusSeconds(9)
-            Then("직전 결과를 그대로 준다 (JVM 을 다시 멈추지 않는다)") {
-                (dumper.dump() === first) shouldBe true
-            }
-        }
-        When("10초가 지나면") {
-            val first = dumper.dump()
-            clock.now = clock.now.plusSeconds(10)
-            Then("새로 뜬다") {
-                (dumper.dump() === first) shouldBe false
+            clock.now = clock.now.plusSeconds(3)
+            Then("직전 결과를 돌려주지 않고 새로 뜬다 (묶음의 장마다 다른 순간이어야 한다)") {
                 dumper.dump().takenAt() shouldNotBe first.takenAt()
             }
         }
