@@ -8,6 +8,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -19,7 +21,7 @@ import java.util.logging.Logger;
  * loop {
  *   GET {collector}/agent/commands?service=…&instance=…   (Collector 는 최대 25초 붙잡는다, 우리는 30초까지 기다린다)
  *     204       → 명령 없음, 곧바로 다시 묻는다
- *     200       → THREAD_DUMP 면 덤프 → POST {reply_to}/agent/commands/{id}/result (1초 간격 3번까지)
+ *     200       → THREAD_DUMP 면 count 장을 interval_ms 간격으로 뜬 묶음 → POST {reply_to}/agent/commands/{id}/result (1초 간격 3번까지)
  *                 읽을 수 없는 본문이면 백오프 (주소가 Collector 가 아닌 곳을 가리킬 때 고속 루프를 막는다)
  *     409       → 같은 이름표의 다른 JVM 이 폴링 중 (이름표 중복 설정). 백오프
  *     그 밖     → 1 → 60초 백오프 뒤 다시
@@ -114,18 +116,40 @@ final class CommandPoller implements Runnable {
             log.warning("[monimo] 모르는 명령을 무시했다 : " + command.type());
             return true;
         }
-        sendResult(command, dumper.dump());
+        sendResult(command, dumpBatch(command));
         return true;
     }
 
-    /** 덤프를 명령을 준 Collector(reply_to)로 보낸다. 실패하면 1초 간격 3번까지, 그래도 안 되면 로그만 남기고 버린다 */
-    void sendResult(Command command, ThreadDumper.Dump dump) throws InterruptedException {
+    /**
+     * count 장을 첫 장 시작 기준 interval_ms 간격(0 · interval · 2×interval …)으로 떠서 dumps 에 담는다. 간격이 일정해야 장 사이
+     * cpu= 차이를 같은 길이로 비교할 수 있다. 중간 장에서 실패하면 뜬 장까지만 준다 — 각 장은 그 자체로 완전한 덤프이고,
+     * 실패하는 때가 바로 문제가 난 순간이라 버리지 않는다. 첫 장부터 실패하면 그대로 던진다(결과 없음 = Collector 504)
+     */
+    List<ThreadDumper.Dump> dumpBatch(Command command) throws InterruptedException {
+        List<ThreadDumper.Dump> dumps = new ArrayList<>();
+        long start = System.nanoTime();
+        for (int i = 0; i < command.count(); i++) {
+            long waitNanos = start + i * command.intervalMs() * 1_000_000L - System.nanoTime();
+            if (waitNanos > 0) Thread.sleep(waitNanos / 1_000_000L, (int) (waitNanos % 1_000_000L));
+            try {
+                dumps.add(dumper.dump());
+            } catch (Throwable e) {
+                if (dumps.isEmpty()) throw e;
+                log.log(Level.WARNING, "[monimo] 덤프 " + (i + 1) + "/" + command.count() + " 장째 실패, 뜬 " + dumps.size() + "장만 보낸다 : " + e);
+                break;
+            }
+        }
+        return dumps;
+    }
+
+    /** 덤프 묶음을 명령을 준 Collector(reply_to)로 보낸다. 실패하면 1초 간격 3번까지, 그래도 안 되면 로그만 남기고 버린다 */
+    void sendResult(Command command, List<ThreadDumper.Dump> dumps) throws InterruptedException {
         HttpRequest request = HttpRequest.newBuilder(URI.create(stripSlash(command.replyTo()) + "/agent/commands/"
                         + URLEncoder.encode(command.commandId(), StandardCharsets.UTF_8) + "/result"))
                 .timeout(RESULT_TIMEOUT)
                 .header(TOKEN_HEADER, config.token())
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(resultJson(dump)))
+                .POST(HttpRequest.BodyPublishers.ofString(resultJson(dumps)))
                 .build();
         for (int attempt = 1; attempt <= RESULT_ATTEMPTS; attempt++) {
             try {
@@ -145,15 +169,31 @@ final class CommandPoller implements Runnable {
         }
     }
 
-    String resultJson(ThreadDumper.Dump dump) {
-        return "{\"service\":" + Json.quote(config.service())
-                + ",\"instance\":" + Json.quote(config.instance())
-                + ",\"taken_at\":" + Json.quote(dump.takenAt().toString())
-                + ",\"elapsed_ms\":" + dump.elapsedMs()
-                + ",\"thread_count\":" + dump.threadCount()
-                + ",\"format\":\"jstack\""
-                + ",\"dump\":" + Json.quote(dump.text())
-                + "}";
+    /**
+     * {service, instance, format, dumps: [{seq, taken_at, elapsed_ms, thread_count, dump}, …]}.
+     * 맨 위의 taken_at · elapsed_ms · thread_count · dump 는 첫 장 값이다 — 묶음 이전 API server 는 이것만 읽는다
+     */
+    String resultJson(List<ThreadDumper.Dump> dumps) {
+        ThreadDumper.Dump first = dumps.get(0);
+        StringBuilder b = new StringBuilder("{\"service\":").append(Json.quote(config.service()))
+                .append(",\"instance\":").append(Json.quote(config.instance()))
+                .append(",\"format\":\"jstack\"");
+        fields(first, b);
+        b.append(",\"dumps\":[");
+        for (int i = 0; i < dumps.size(); i++) {
+            if (i > 0) b.append(',');
+            b.append("{\"seq\":").append(i + 1);
+            fields(dumps.get(i), b);
+            b.append('}');
+        }
+        return b.append("]}").toString();
+    }
+
+    private static void fields(ThreadDumper.Dump dump, StringBuilder b) {
+        b.append(",\"taken_at\":").append(Json.quote(dump.takenAt().toString()))
+                .append(",\"elapsed_ms\":").append(dump.elapsedMs())
+                .append(",\"thread_count\":").append(dump.threadCount())
+                .append(",\"dump\":").append(Json.quote(dump.text()));
     }
 
     URI pollUri() {

@@ -22,21 +22,20 @@ import java.util.Set;
  *   <li>ThreadInfo.toString() 은 스택을 8줄에서 자르고 모양도 jstack 과 달라 직접 만든다. 화면 파서와 외부 분석 도구가 jstack 모양을 읽는다 (#57)
  *   <li>jstack 에 있고 여기 없는 것 : nid · tid · elapsed(ThreadMXBean 이 스레드 시작 시각을 주지 않는다) · JVM 내부 스레드
  *   <li>스택은 스레드마다 128줄까지 (MAX_DEPTH). 원인은 위쪽(지금 실행 중인 줄)에 있다
- *   <li>덤프는 모든 스레드를 잠깐 멈춘다(safepoint). 실측 : 결제 스레드 30개 약 15 ms, 주문 스레드 42개 66 ms (#34).
- *       락을 쥔 synchronizer 를 찾느라 힙을 훑어서(jstack -l 과 같음) 힙이 크면 더 길 수 있다. 10초 안에 또 오면 직전 결과를 다시 준다 (연타 보호)
+ *   <li>덤프는 모든 스레드를 잠깐 멈춘다(safepoint). 실측 : 결제 스레드 30개 약 15 ms, 주문 스레드 42개 66 ms (#34),
+ *       부하 중 중앙값 204 ms (backend #260). 락을 쥔 synchronizer 를 찾느라 힙을 훑어서(jstack -l 과 같음) 힙이 크면 더 길 수 있다.
+ *       부를 때마다 새로 뜬다 — 연타는 API server 가 파드당 묶음 하나로 막는다
  * </ul>
  */
 final class ThreadDumper {
 
     static final int MAX_DEPTH = 128;
-    static final long REUSE_MILLIS = 10_000;
 
     record Dump(Instant takenAt, long elapsedMs, int threadCount, String text) {}
 
     private final ThreadMXBean mx;
     private final Clock clock;
     private final String vmLine;
-    private Dump last;
 
     ThreadDumper() {
         this(ManagementFactory.getThreadMXBean(), Clock.systemUTC());
@@ -52,9 +51,6 @@ final class ThreadDumper {
     /** 일꾼 스레드 하나만 부르지만, 테스트 · 안전을 위해 동기화한다 */
     synchronized Dump dump() {
         Instant now = clock.instant();
-        if (last != null && now.toEpochMilli() - last.takenAt().toEpochMilli() < REUSE_MILLIS) {
-            return last;
-        }
         long t0 = System.nanoTime();
         ThreadInfo[] infos = mx.dumpAllThreads(mx.isObjectMonitorUsageSupported(), mx.isSynchronizerUsageSupported(), MAX_DEPTH);
         long[] deadlocked = mx.isSynchronizerUsageSupported() ? mx.findDeadlockedThreads() : mx.findMonitorDeadlockedThreads();
@@ -70,8 +66,7 @@ final class ThreadDumper {
             format(info, cpu ? mx.getThreadCpuTime(info.getThreadId()) : -1, b);
         }
         if (deadlocked != null && deadlocked.length > 0) appendDeadlocks(infos, deadlocked, b);
-        last = new Dump(now, elapsedMs, count, b.toString());
-        return last;
+        return new Dump(now, elapsedMs, count, b.toString());
     }
 
     /** jstack 모양 한 스레드. cpuNanos 가 음수면(미지원 · 이미 끝난 스레드) cpu= 를 뺀다 */
