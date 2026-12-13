@@ -4,6 +4,10 @@ import com.sun.net.httpserver.HttpServer
 import io.kotest.core.spec.style.BehaviorSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import java.lang.management.ManagementFactory
+import java.lang.management.ThreadMXBean
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Proxy
 import java.net.InetSocketAddress
 import java.net.http.HttpClient
 import java.util.concurrent.CopyOnWriteArrayList
@@ -39,11 +43,36 @@ class CommandPollerTest : BehaviorSpec({
         fun stop() = server.stop(0)
     }
 
-    fun poller(collector: FakeCollector) = CommandPoller(
+    fun poller(collector: FakeCollector, dumper: ThreadDumper = ThreadDumper()) = CommandPoller(
         ExtensionConfig(collector.url, "t0ken", "shop-order", "shop-order-local-1"),
         HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build(),
-        ThreadDumper(),
+        dumper,
     )
+
+    /** reply 로 회신하는 명령을 주는 가짜 Collector 를 세워 한 번 묻고, reply 가 받은 결과 본문을 돌려준다 */
+    fun pollWith(command: String, dumper: ThreadDumper = ThreadDumper()): String {
+        val reply = FakeCollector(200, "")
+        val collector = FakeCollector(200, command.replace("REPLY", reply.url))
+        poller(collector, dumper).pollOnce()
+        reply.stop(); collector.stop()
+        return reply.received.single { it.method == "POST" }.body
+    }
+
+    /** n 번째(1부터) dumpAllThreads 에서 실패하는 ThreadMXBean. 나머지는 이 JVM 의 진짜 값을 준다 */
+    fun failingAt(n: Int): ThreadMXBean {
+        val real = ManagementFactory.getThreadMXBean()
+        val calls = AtomicInteger()
+        return Proxy.newProxyInstance(ThreadMXBean::class.java.classLoader, arrayOf(ThreadMXBean::class.java)) { _, method, args ->
+            if (method.name == "dumpAllThreads" && calls.incrementAndGet() == n) throw OutOfMemoryError("덤프 글을 만들 메모리가 없다")
+            try {
+                method.invoke(real, *(args ?: emptyArray()))
+            } catch (e: InvocationTargetException) {
+                throw e.targetException
+            }
+        } as ThreadMXBean
+    }
+
+    fun seqCount(body: String) = Regex("\"seq\":").findAll(body).count()
 
     Given("한 번 묻기") {
         When("Collector 가 204(명령 없음)를 주면") {
@@ -71,6 +100,27 @@ class CommandPollerTest : BehaviorSpec({
                 post.body shouldContain "\"instance\":\"shop-order-local-1\""
                 post.body shouldContain "\"format\":\"jstack\""
                 post.body shouldContain "\\tat "
+            }
+        }
+        When("3장 · 100ms 간격 묶음 명령을 주면") {
+            val started = System.nanoTime()
+            val body = pollWith("""{"command_id":"c-43","type":"THREAD_DUMP","reply_to":"REPLY","timeout_ms":10000,"count":3,"interval_ms":100}""")
+            val tookMs = (System.nanoTime() - started) / 1_000_000
+            Then("세 장을 간격대로 떠서 dumps 에 seq 순으로 한 번에 보낸다") {
+                seqCount(body) shouldBe 3
+                body shouldContain "\"seq\":1"
+                body shouldContain "\"seq\":3"
+                (tookMs >= 200) shouldBe true
+            }
+            Then("맨 위에는 첫 장 값도 둔다 (묶음 이전 API server 용)") {
+                body shouldContain "\"format\":\"jstack\",\"taken_at\":"
+            }
+        }
+        When("묶음의 두 번째 장에서 실패하면") {
+            val dumper = ThreadDumper(failingAt(2), java.time.Clock.systemUTC())
+            val body = pollWith("""{"command_id":"c-44","type":"THREAD_DUMP","reply_to":"REPLY","timeout_ms":10000,"count":3,"interval_ms":10}""", dumper)
+            Then("뜬 첫 장만 보낸다") {
+                seqCount(body) shouldBe 1
             }
         }
         When("THREAD_DUMP 가 아닌 명령이면") {
@@ -106,7 +156,7 @@ class CommandPollerTest : BehaviorSpec({
         When("회신 주소가 두 번 500 뒤 200 을 주면") {
             val reply = FakeCollector(204, resultStatuses = listOf(500, 500, 200))
             val p = poller(reply)
-            p.sendResult(Command("c-7", "THREAD_DUMP", reply.url, 10_000), ThreadDumper().dump())
+            p.sendResult(Command("c-7", "THREAD_DUMP", reply.url, 10_000), listOf(ThreadDumper().dump()))
             reply.stop()
             Then("1초 간격으로 세 번까지 보내 성공한다") {
                 reply.received.count { it.method == "POST" } shouldBe 3
@@ -114,7 +164,7 @@ class CommandPollerTest : BehaviorSpec({
         }
         When("회신 주소가 404 를 주면 (이미 끝난 명령)") {
             val reply = FakeCollector(204, resultStatuses = listOf(404))
-            poller(reply).sendResult(Command("c-8", "THREAD_DUMP", reply.url, 10_000), ThreadDumper().dump())
+            poller(reply).sendResult(Command("c-8", "THREAD_DUMP", reply.url, 10_000), listOf(ThreadDumper().dump()))
             reply.stop()
             Then("다시 보내지 않는다") {
                 reply.received.count { it.method == "POST" } shouldBe 1
